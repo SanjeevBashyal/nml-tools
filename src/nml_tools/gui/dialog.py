@@ -6,7 +6,6 @@ from __future__ import annotations
 import copy
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import product
 from pathlib import Path
 from shutil import copy2
 from typing import Any
@@ -41,16 +40,14 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from .arrays import array_shape
 from .fields import InputValidationError, NamelistForm, _exec, validation_focus_widget
 from .highlighter import NamelistHighlighter
 from .model import (
-    MISSING,
+    FieldError,
     GuiProfile,
     GuiProject,
     GuiProjectProfile,
     GuiProjectRequest,
-    InputArray,
     _normalize_dimensions,
     _normalize_profile_values,
     _profile_path,
@@ -63,106 +60,26 @@ from .model import (
     load_project,
     load_project_profile_file,
     overlay_values,
-    persistence_default,
     profile_from_namelist,
     recover_dimensions,
     render_profile,
     save_profiles,
     save_project_profile,
-    suggestion,
+    untouched_page_values,
     validate_project_filename,
     validate_project_name,
 )
 from .ui import load_ui
-
-_UNSET = object()
 
 
 def _untouched_page_values(
     schema: Mapping[str, Any], source: Mapping[str, Any] | None, sizes: Mapping[str, int]
 ) -> dict[str, Any]:
     """Collect loaded values and defaults without constructing an unseen page."""
-    properties = schema.get("properties", {})
-    required = {str(name).lower() for name in schema.get("required", [])}
-    raw = source or {}
-    result: dict[str, Any] = {}
-    for name, child in properties.items():
-        if not isinstance(name, str) or not isinstance(child, Mapping):
-            continue
-        try:
-            value = _untouched_value(
-                child,
-                raw.get(name, _UNSET),
-                name.lower() in required or "default" in child,
-                name,
-                sizes,
-            )
-        except ValueError as exc:
-            raise InputValidationError(name, None, str(exc)) from exc
-        if value is not _UNSET:
-            result[name] = value
-    return result
-
-
-def _untouched_value(
-    schema: Mapping[str, Any],
-    value: Any,
-    required: bool,
-    name: str,
-    sizes: Mapping[str, int],
-) -> Any:
-    """Apply GUI default/required rules to an unvisited field."""
-    kind = schema.get("type")
-    if value is not _UNSET:
-        if kind == "string" and value == "":
-            if "default" in schema:
-                return copy.deepcopy(schema["default"])
-            if required:
-                raise ValueError(f"required field '{name}' has no value")
-            return _UNSET
-        if kind != "object" or not isinstance(value, Mapping):
-            return copy.deepcopy(value)
-        base = schema.get("default", {})
-        source = overlay_values(base, value) if isinstance(base, Mapping) else dict(value)
-    elif "default" in schema:
-        return suggestion(schema, sizes) if kind == "array" else copy.deepcopy(schema["default"])
-    elif kind == "array":
-        default = persistence_default(schema, sizes)
-        if default is _UNSET or default is MISSING:
-            if required:
-                raise ValueError(f"required field '{name}' has no value")
-            return _UNSET
-        shape = array_shape(default)
-        return InputArray(
-            default,
-            set(product(*(range(1, size + 1) for size in shape))),
-        )
-    elif kind != "object":
-        if required:
-            raise ValueError(f"required field '{name}' has no value")
-        return _UNSET
-    else:
-        source = {}
-        if not required:
-            return _UNSET
-    properties = schema.get("properties", {})
-    child_required = {str(item).lower() for item in schema.get("required", [])}
-    result: dict[str, Any] = {}
-    for child_name, child in properties.items():
-        if not isinstance(child_name, str) or not isinstance(child, Mapping):
-            continue
-        child_value = _untouched_value(
-            child,
-            source.get(child_name, _UNSET),
-            child_name.lower() in child_required or "default" in child,
-            f"{name}%{child_name}",
-            sizes,
-        )
-        if child_value is not _UNSET:
-            result[child_name] = child_value
-    if required and not result:
-        raise ValueError(f"required field '{name}' has no value")
-    return result
+    try:
+        return untouched_page_values(schema, source, sizes)
+    except FieldError as exc:
+        raise InputValidationError(exc.name, None, str(exc)) from exc
 
 
 class NamelistPage(QWidget):

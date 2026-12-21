@@ -2410,3 +2410,40 @@ def test_final_project_removal_and_dirty_close_guard(application, project, monke
     assert dialog.active_project is None and not dialog.editors and dialog.config_tab is None
     assert dialog.tabs.currentWidget() is dialog.empty_view
     dialog.reject()
+
+
+
+def test_save_project_writes_what_the_editor_saves_for_pages_nobody_opened(
+    application, project, tmp_path
+):
+    """`save_project` (no Qt) writes an unopened page as the editor saves it. (The editor builds
+    each file's first page at once; here that page holds a scalar only, saved alike either way.)"""
+    from nml_tools.gui.model import (
+        _normalize_profile_values,
+        load_profile,
+        overlay_values,
+        save_profiles,
+        save_project,
+    )
+
+    title = {"type": "string", "x-fortran-len": 8, "default": "mhm"}
+    schema = {"type": "object", "x-fortran-namelist": "head", "properties": {"title": title}}
+    head = NamelistPage("head", "head", schema)
+    profile = replace(project.profiles[0], pages=(head, *project.profiles[0].pages))
+    project = replace(project, profiles=(profile,), namelists=profile.pages)
+    initial = {"main": {"run": {"count": 7}}}
+    headless, editor = tmp_path / "headless", tmp_path / "editor"
+    for root in (headless, editor):
+        root.mkdir()
+        (root / "run.nml").write_text("&run\n  label = 'saved'\n/\n", encoding="utf-8")
+    assert save_project(project, initial, {"n": 2}, output_root=headless) == [headless / "run.nml"]
+    dimensions = recover_dimensions(project, [editor / "run.nml"], {"n": 2}, output_root=editor)
+    sizes = {**project.constants, **dimensions}
+    values = overlay_values(load_profile(project, profile, dimensions, output_root=editor),
+                            _normalize_profile_values(initial["main"], profile, sizes))
+    page = gui_dialog.NamelistPage(project, profile, values, dimensions, output_root=editor)
+    save_profiles(project, [(profile, page.values(), dimensions)], editor)
+    written = (headless / "run.nml").read_text(encoding="utf-8")
+    assert written == (editor / "run.nml").read_text(encoding="utf-8")
+    assert "count = 7" in written
+    assert 'label = "saved"' in written  # the saved value stays; defaults fill the rest

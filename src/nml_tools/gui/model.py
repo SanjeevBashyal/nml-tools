@@ -32,7 +32,7 @@ from ..cli import (
 from ..codegen_fortran import _format_scalar_default
 from ..schema import SchemaResolver
 from ..validate import _scalar_constraints, _validate_scalar_value, validate_schema_defaults
-from .arrays import initial_array, resolve_shape
+from .arrays import array_shape, initial_array, resolve_shape
 
 MISSING = object()
 GUI_REF_ORIGIN_KEY = "_nml_tools_gui_ref_origin"
@@ -1386,3 +1386,145 @@ def _atomic_write_many(outputs: Mapping[Path, str]) -> None:
     for backup in backups.values():
         if backup is not None:
             backup.unlink(missing_ok=True)
+
+
+_UNSET = object()
+
+
+class FieldError(ValueError):
+    """A namelist field that has no usable value; `name` is the field."""
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
+
+
+def untouched_page_values(
+    schema: Mapping[str, Any], source: Mapping[str, Any] | None, sizes: Mapping[str, int]
+) -> dict[str, Any]:
+    """Collect loaded values and defaults for a page nobody opened, as the editor saves it."""
+    properties = schema.get("properties", {})
+    required = {str(name).lower() for name in schema.get("required", [])}
+    raw = source or {}
+    result: dict[str, Any] = {}
+    for name, child in properties.items():
+        if not isinstance(name, str) or not isinstance(child, Mapping):
+            continue
+        try:
+            value = _untouched_value(
+                child,
+                raw.get(name, _UNSET),
+                name.lower() in required or "default" in child,
+                name,
+                sizes,
+            )
+        except ValueError as exc:
+            raise FieldError(name, str(exc)) from exc
+        if value is not _UNSET:
+            result[name] = value
+    return result
+
+
+def _untouched_value(
+    schema: Mapping[str, Any],
+    value: Any,
+    required: bool,
+    name: str,
+    sizes: Mapping[str, int],
+) -> Any:
+    """Apply GUI default/required rules to an unvisited field."""
+    kind = schema.get("type")
+    if value is not _UNSET:
+        if kind == "string" and value == "":
+            if "default" in schema:
+                return copy.deepcopy(schema["default"])
+            if required:
+                raise ValueError(f"required field '{name}' has no value")
+            return _UNSET
+        if kind != "object" or not isinstance(value, Mapping):
+            return copy.deepcopy(value)
+        base = schema.get("default", {})
+        source = overlay_values(base, value) if isinstance(base, Mapping) else dict(value)
+    elif "default" in schema:
+        return suggestion(schema, sizes) if kind == "array" else copy.deepcopy(schema["default"])
+    elif kind == "array":
+        default = persistence_default(schema, sizes)
+        if default is _UNSET or default is MISSING:
+            if required:
+                raise ValueError(f"required field '{name}' has no value")
+            return _UNSET
+        shape = array_shape(default)
+        return InputArray(
+            default,
+            set(product(*(range(1, size + 1) for size in shape))),
+        )
+    elif kind != "object":
+        if required:
+            raise ValueError(f"required field '{name}' has no value")
+        return _UNSET
+    else:
+        source = {}
+        if not required:
+            return _UNSET
+    properties = schema.get("properties", {})
+    child_required = {str(item).lower() for item in schema.get("required", [])}
+    result: dict[str, Any] = {}
+    for child_name, child in properties.items():
+        if not isinstance(child_name, str) or not isinstance(child, Mapping):
+            continue
+        child_value = _untouched_value(
+            child,
+            source.get(child_name, _UNSET),
+            child_name.lower() in child_required or "default" in child,
+            f"{name}%{child_name}",
+            sizes,
+        )
+        if child_value is not _UNSET:
+            result[child_name] = child_value
+    if required and not result:
+        raise ValueError(f"required field '{name}' has no value")
+    base = schema.get("default")
+    if isinstance(base, Mapping):  # as the editor's form writes it: the default's components first
+        result = {**{key: result[key] for key in base if key in result}, **result}
+    return result
+
+def save_project(
+    project: GuiProject,
+    initial_values: Mapping[str, Any] | None = None,
+    initial_dimensions: Mapping[str, int] | None = None,
+    output_root: Path | None = None,
+) -> list[Path]:
+    """Save every file profile of `project` as the editor's Save does when no page was opened.
+
+    Each file gets its saved values with `initial_values` (``{file profile: {namelist: fields}}``)
+    over them, every page completed by its defaults and required values, and the dimension sources.
+    Returns the files written.
+    """
+    root = Path(output_root or project.output_root)
+    profiles = ensure_dimension_sources(project, project.profiles)
+    paths = [_profile_path(project, profile, root) for profile in profiles]
+    if len(paths) != len(set(paths)):
+        raise ValueError("the project writes more than one profile to one file")
+    dimensions = recover_dimensions(
+        project, paths, dict(initial_dimensions or {}), output_root=root, profiles=profiles
+    )
+    sizes = {**project.constants, **dimensions}
+    sources = dimension_source_values(project, profiles, dimensions)
+    initial = initial_values or {}
+    updates = []
+    for profile in profiles:
+        values = load_profile(project, profile, dimensions, output_root=root)
+        if initial.get(profile.key):
+            values = overlay_values(
+                values, _normalize_profile_values(initial[profile.key], profile, sizes)
+            )
+        source = sources.get(profile.key, {})
+        values = overlay_values(values, source)
+        pages = {}
+        for page in profile.pages:
+            pages[page.name] = untouched_page_values(page.schema, values.get(page.name), sizes)
+            if page.name in source:
+                pages[page.name] = overlay_values(pages[page.name], source[page.name])
+        updates.append((profile, pages, dimensions))
+    save_profiles(project, updates, root)
+    return paths
